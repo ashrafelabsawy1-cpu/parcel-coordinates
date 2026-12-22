@@ -301,92 +301,112 @@ var Geo = (function(){
     };
   }
 
-  function groupValue(part){
-    var d = part[0], m = part[1] || 0, s = part[2] || 0;
-    var sign = d < 0 ? -1 : 1;
-    return sign*(Math.abs(d) + m/60 + s/3600);
+  function hasFrac(v){ return Math.abs(v - Math.round(v)) > 1e-9; }
+
+  // DMS written on Arabic sheets often comes out reversed (seconds first, degrees last),
+  // e.g. 14.07'15°30". Score both readings and take the valid, plausible one.
+  function tripleValue(nums){
+    var a = nums[0], b = nums[1], c = nums[2];
+    var asIs = {d:a, m:b, s:c}, rev = {d:c, m:b, s:a};
+    function ok(t){ return t.d >= 0 && t.d <= 180 && t.m >= 0 && t.m < 60 && t.s >= 0 && t.s < 60; }
+    function score(t){
+      var sc = 0;
+      if(hasFrac(t.s)) sc += 2;
+      if(hasFrac(t.d)) sc -= 3;
+      if(hasFrac(t.m)) sc -= 1;
+      if(t.d >= t.m) sc += 1;
+      return sc;
+    }
+    var okA = ok(asIs), okB = ok(rev);
+    if(!okA && !okB) return {error:'قيمة غير منطقية (' + nums.join(' / ') + ') — مش درجات ودقايق وثواني'};
+    var useRev = (okA && !okB) ? false : ((okB && !okA) ? true : (score(rev) > score(asIs)));
+    var t = useRev ? rev : asIs;
+    return {value: t.d + t.m/60 + t.s/3600, kind:'DMS', reversed:useRev};
   }
 
-  function parseGeo(toks, opts){
+  function pairValue(nums){
+    var a = nums[0], b = nums[1];
+    var asIs = {d:a, m:b}, rev = {d:b, m:a};
+    function ok(t){ return t.d >= 0 && t.d <= 180 && t.m >= 0 && t.m < 60; }
+    function score(t){
+      var sc = 0;
+      if(hasFrac(t.m)) sc += 2;
+      if(hasFrac(t.d)) sc -= 3;
+      return sc;
+    }
+    var okA = ok(asIs), okB = ok(rev);
+    if(!okA && !okB) return {error:'قيمة غير منطقية (' + nums.join(' / ') + ') — مش درجات ودقايق'};
+    var useRev = (okA && !okB) ? false : ((okB && !okA) ? true : (score(rev) > score(asIs)));
+    var t = useRev ? rev : asIs;
+    return {value: t.d + t.m/60, kind:'DDM', reversed:useRev};
+  }
+
+  function singleValue(nums){
+    if(nums.length === 1){
+      var v = nums[0];
+      if(Math.abs(v) > 180) return {error:'قيمة أكبر من 180: ' + v};
+      return {value:v, kind:'DD', reversed:false};
+    }
+    if(nums.length === 2) return pairValue(nums);
+    if(nums.length === 3) return tripleValue(nums);
+    return {error:'عدد أرقام غير متوقع (' + nums.length + ')'};
+  }
+
+  var RE_LAT = /(?:\u062e\u0637\s*\u0627\u0644\u0639\u0631\u0636|\u062e\u0637\s*\u0639\u0631\u0636|\u0639\u0631\u0636\s*\u0627\u0644\u0628\u0644\u062f|latitude|\blat\b)/i;
+  var RE_LON = /(?:\u062e\u0637\s*\u0627\u0644\u0637\u0648\u0644|\u062e\u0637\s*\u0637\u0648\u0644|longitude|\blong\b|\blon\b|\blng\b)/i;
+  var RE_PTNO = /(?:\u0627\u0644\u0646\u0642\u0637\u0647|\u0627\u0644\u0646\u0642\u0637\u0629|\u0646\u0642\u0637\u0647|\u0646\u0642\u0637\u0629|point|pt)\s*[:\-]?\s*(\d{1,3})/gi;
+
+  function labelAxis(s){
+    if(RE_LAT.test(s)) return 'lat';
+    if(RE_LON.test(s)) return 'lon';
+    return null;
+  }
+
+  // Splits one line into coordinate values. A direction word (N/S/E/W) closes a value,
+  // so a table row holding several cells yields several values with certain axes.
+  function parseChunkGroups(s, opts, labelAxisHint){
+    var toks = tokenize(s);
+    var numsAll = [], dirsAll = [];
+    toks.forEach(function(t){ if(t.t === 'n') numsAll.push(t.v); else if(t.t === 'd') dirsAll.push(t.v); });
+    if(!numsAll.length) return null;
+
+    var bigIdx = [];
+    numsAll.forEach(function(v, i){ if(Math.abs(v) >= 1000) bigIdx.push(i); });
+    if(bigIdx.length === 2){
+      var u = parseUTM(numsAll, dirsAll, bigIdx, opts);
+      if(u.error) return u;
+      return {utm:{lat:u.point.lat, lon:u.point.lon, zone:u.zone, south:u.south, note:u.note}};
+    }
+
     var groups = [], cur = {nums:[], dir:null};
     toks.forEach(function(t){
-      if(t.t === 'd'){
-        if(cur.nums.length > 0){ cur.dir = t.v; groups.push(cur); cur = {nums:[], dir:null}; }
+      if(t.t === 'n'){ cur.nums.push(t.v); }
+      else if(t.t === 'd'){
+        if(cur.nums.length){ cur.dir = t.v; groups.push(cur); cur = {nums:[], dir:null}; }
         else { cur.dir = t.v; }
-      } else if(t.t === 'n'){
-        cur.nums.push(t.v);
       }
     });
-    if(cur.nums.length > 0) groups.push(cur);
+    if(cur.nums.length) groups.push(cur);
+    if(!groups.length) return {nums:numsAll};
 
-    var parts, kind, order, warnings = [];
-    if(groups.length === 2 && groups[0].nums.length && groups[1].nums.length){
-      parts = [groups[0].nums, groups[1].nums];
-      var d0 = groups[0].dir, d1 = groups[1].dir;
-      var isLat0 = (d0 === 'N' || d0 === 'S'), isLon0 = (d0 === 'E' || d0 === 'W');
-      var isLat1 = (d1 === 'N' || d1 === 'S'), isLon1 = (d1 === 'E' || d1 === 'W');
-      if(isLat0 && isLon1) order = 'latlon';
-      else if(isLon0 && isLat1) order = 'lonlat';
-      else if(isLat0 && isLat1) return {error:'الاتنين شمال/جنوب — ناقص خط الطول'};
-      else if(isLon0 && isLon1) return {error:'الاتنين شرق/غرب — ناقص خط العرض'};
-      else order = null;
-    } else {
-      var nums = [];
-      toks.forEach(function(t){ if(t.t === 'n') nums.push(t.v); });
-      if(nums.length === 2){ parts = [[nums[0]], [nums[1]]]; }
-      else if(nums.length === 4){ parts = [[nums[0], nums[1]], [nums[2], nums[3]]]; }
-      else if(nums.length === 6){ parts = [[nums[0],nums[1],nums[2]], [nums[3],nums[4],nums[5]]]; }
-      else if(nums.length === 3){ return {error:'3 أرقام بس — يا ناقص إحداثي، يا إحداثي واحد مرقّم غلط'}; }
-      else if(nums.length === 5){ return {error:'5 أرقام — مش فاهم التقسيم، اكتب النقطتين كاملين'}; }
-      else { return {error:'عدد الأرقام غير متوقع (' + nums.length + ')'}; }
-      order = null;
+    var hasDir = groups.some(function(g){ return !!g.dir; });
+    if(!hasDir && groups.length === 1 && labelAxisHint){
+      var r0 = singleValue(groups[0].nums);
+      if(r0.error) return r0;
+      return {values:[{axis:labelAxisHint, value:r0.value, kind:r0.kind, reversed:r0.reversed}]};
     }
+    if(!hasDir) return {nums:numsAll};
 
-    var v1 = groupValue(parts[0]), v2 = groupValue(parts[1]);
-    kind = parts[0].length === 1 && parts[1].length === 1 ? 'DD'
-         : (parts[0].length === 2 && parts[1].length === 2 ? 'DDM' : 'DMS');
-
-    parts.forEach(function(p){
-      if(p.length > 1 && p[1] >= 60) warnings.push('الدقايق أكبر من 60');
-      if(p.length > 2 && p[2] >= 60) warnings.push('الثواني أكبر من 60');
-    });
-
-    var lat, lon, guessed = false;
-    if(order === 'latlon'){ lat = v1; lon = v2; }
-    else if(order === 'lonlat'){ lat = v2; lon = v1; }
-    else {
-      guessed = true;
-      if(Math.abs(v1) > 90 && Math.abs(v2) <= 90){ lat = v2; lon = v1; order = 'lonlat'; }
-      else { lat = v1; lon = v2; order = 'latlon'; }
+    var values = [];
+    for(var i = 0; i < groups.length; i++){
+      var g = groups[i];
+      var r = singleValue(g.nums);
+      if(r.error) return r;
+      var axis = (g.dir === 'N' || g.dir === 'S') ? 'lat' : 'lon';
+      var sign = (g.dir === 'S' || g.dir === 'W') ? -1 : 1;
+      values.push({axis:axis, value:sign*r.value, kind:r.kind, reversed:r.reversed});
     }
-    // hemisphere letters carry the sign
-    if(groups.length === 2){
-      var dl = (order === 'latlon') ? groups[0].dir : groups[1].dir;
-      var dn = (order === 'latlon') ? groups[1].dir : groups[0].dir;
-      if(dl === 'S') lat = -Math.abs(lat);
-      if(dl === 'N') lat = Math.abs(lat);
-      if(dn === 'W') lon = -Math.abs(lon);
-      if(dn === 'E') lon = Math.abs(lon);
-    }
-    if(opts.swap){ var t = lat; lat = lon; lon = t; order = (order === 'latlon' ? 'lonlat' : 'latlon'); guessed = true; }
-
-    if(Math.abs(lat) > 90) return {error:'خط العرض ' + lat.toFixed(6) + ' أكبر من 90 — يمكن الأرقام مقلوبة'};
-    if(Math.abs(lon) > 180) return {error:'خط الطول ' + lon.toFixed(6) + ' أكبر من 180'};
-
-    return { point:{lat:lat, lon:lon}, kind:kind, order:order, guessed:guessed, warnings:warnings };
-  }
-
-  function parseLine(line, opts){
-    var s = normalizeLine(line);
-    if(!/\d/.test(s)) return null;
-    var toks = tokenize(s);
-    var nums = [], dirs = [];
-    toks.forEach(function(t){ if(t.t === 'n') nums.push(t.v); else if(t.t === 'd') dirs.push(t.v); });
-    if(!nums.length) return null;
-    var bigIdx = [];
-    nums.forEach(function(v, i){ if(Math.abs(v) >= 1000) bigIdx.push(i); });
-    if(bigIdx.length === 2) return parseUTM(nums, dirs, bigIdx, opts);
-    return parseGeo(toks, opts);
+    return {values:values};
   }
 
   function parseText(text, opts){
@@ -396,23 +416,136 @@ var Geo = (function(){
       var hz = raw.match(/(?:zone|\u0632\u0648\u0646|\u0645\u0646\u0637\u0642\u0629|\u0645\u0646\u0637\u0642\u0647)\s*[:#]?\s*(\d{1,2})/i);
       if(hz){ var zz = parseInt(hz[1], 10); if(zz >= 1 && zz <= 60) opts.zone = zz; }
     }
+    var out = {points:[], errors:[], kinds:{}, orderCount:{latlon:0, lonlat:0}, zone:null, south:false,
+               notes:[], guessed:0, reversed:0, labeled:0, numbered:false};
     var lines = raw.split(/\r?\n/);
-    var out = {points:[], errors:[], kinds:{}, orderCount:{latlon:0, lonlat:0}, zone:null, south:false, notes:[], guessed:0};
-    lines.forEach(function(line, i){
-      if(!line || !line.trim()) return;
-      var r = parseLine(line, opts);
-      if(!r) return;
-      if(r.error){ out.errors.push({line:i+1, text:line.trim(), message:r.error}); return; }
-      r.point.raw = line.trim();
-      r.point.kind = r.kind;
-      out.points.push(r.point);
-      out.kinds[r.kind] = (out.kinds[r.kind] || 0) + 1;
-      if(r.order) out.orderCount[r.order]++;
-      if(r.guessed) out.guessed = (out.guessed || 0) + 1;
+    var partials = [];      // {lat?, lon?, kind, line, raw, reversed, seq}
+    var idxQueue = [];      // printed point numbers, in document order
+    var seq = 0;
+
+    function takeUtm(r){
       if(r.zone != null){ out.zone = r.zone; out.south = r.south; }
       if(r.note && out.notes.indexOf(r.note) < 0) out.notes.push(r.note);
+    }
+
+    lines.forEach(function(line, i){
+      var s = normalizeLine(line);
+      if(!/\d/.test(s)) return;
+
+      // printed point numbers -> column order
+      var ptn = [], m;
+      RE_PTNO.lastIndex = 0;
+      while((m = RE_PTNO.exec(s)) !== null) ptn.push({idx:parseInt(m[1], 10), pos:m.index, len:m[0].length});
+      var headerOnly = ptn.length > 0 && !RE_LAT.test(s) && !RE_LON.test(s) &&
+                       s.replace(RE_PTNO, ' ').replace(/[\d.,:'"\u00b0\s\-\u060c]/g, '').length === 0;
+      if(headerOnly){ ptn.forEach(function(q){ idxQueue.push(q.idx); }); return; }
+
+      var rr = parseChunkGroups(s, opts, labelAxis(s));
+      if(!rr) return;
+      if(rr.error){ out.errors.push({line:i+1, text:line.trim(), message:rr.error}); return; }
+      if(rr.utm){
+        takeUtm(rr.utm);
+        partials.push({lat:rr.utm.lat, lon:rr.utm.lon, kind:'UTM', line:i+1, raw:line.trim(), seq:seq++});
+        out.orderCount.latlon++;
+        return;
+      }
+      if(rr.values && rr.values.length){
+        var lab = labelAxis(s);
+        if(lab) out.labeled++;
+        rr.values.forEach(function(v){
+          var axis = v.axis || lab;
+          if(!axis){
+            out.errors.push({line:i+1, text:line.trim(), message:'مش عارف ده خط عرض ولا خط طول — اكتب الكلمة (شمال/شرق)'});
+            return;
+          }
+          var rec = {kind:v.kind, line:i+1, raw:line.trim(), reversed:!!v.reversed, seq:seq++};
+          if(axis === 'lat') rec.lat = v.value; else rec.lon = v.value;
+          partials.push(rec);
+        });
+        return;
+      }
+      if(rr.nums){
+        var nums = rr.nums, parts = null;
+        if(nums.length === 2) parts = [[nums[0]], [nums[1]]];
+        else if(nums.length === 4) parts = [[nums[0], nums[1]], [nums[2], nums[3]]];
+        else if(nums.length === 6) parts = [[nums[0],nums[1],nums[2]], [nums[3],nums[4],nums[5]]];
+        if(!parts){ out.errors.push({line:i+1, text:line.trim(), message:'عدد أرقام غير متوقع (' + nums.length + ')'}); return; }
+        var r0 = singleValue(parts[0]), r1 = singleValue(parts[1]);
+        if(r0.error || r1.error){ out.errors.push({line:i+1, text:line.trim(), message:(r0.error || r1.error)}); return; }
+        var lat = r0.value, lon = r1.value, ord = 'latlon';
+        if(Math.abs(lat) > 90 && Math.abs(lon) <= 90){ var tmp = lat; lat = lon; lon = tmp; ord = 'lonlat'; }
+        else if(Math.abs(lat) <= 90 && Math.abs(lon) <= 90){ out.guessed++; }
+        if(opts.swap){ var t2 = lat; lat = lon; lon = t2; ord = (ord === 'latlon' ? 'lonlat' : 'latlon'); }
+        if(Math.abs(lat) > 90){ out.errors.push({line:i+1, text:line.trim(), message:'خط العرض ' + lat.toFixed(4) + ' أكبر من 90 — يمكن الأرقام مقلوبة'}); return; }
+        if(Math.abs(lon) > 180){ out.errors.push({line:i+1, text:line.trim(), message:'خط الطول ' + lon.toFixed(4) + ' أكبر من 180'}); return; }
+        out.orderCount[ord]++;
+        partials.push({lat:lat, lon:lon, kind:r0.kind, line:i+1, raw:line.trim(), reversed:(r0.reversed || r1.reversed), seq:seq++});
+      }
     });
+
+    // pair the latitude lines with the longitude lines that belong to them
+    var complete = partials.filter(function(p){ return p.lat != null && p.lon != null; });
+    var latOnly = partials.filter(function(p){ return p.lat != null && p.lon == null; });
+    var lonOnly = partials.filter(function(p){ return p.lon != null && p.lat == null; });
+    if(latOnly.length && lonOnly.length && latOnly.length === lonOnly.length){
+      latOnly.forEach(function(p, i){ p.lon = lonOnly[i].lon; complete.push(p); });
+    } else {
+      latOnly.concat(lonOnly).forEach(function(p){
+        out.errors.push({line:p.line, text:p.raw,
+          message:'فيه ' + (p.lat != null ? 'خط العرض' : 'خط الطول') + ' لوحده — مش لاقي الإحداثي التاني بتاعه'});
+      });
+    }
+    complete.sort(function(a, b){ return a.seq - b.seq; });
+
+    if(idxQueue.length === complete.length && complete.length > 1){
+      complete.forEach(function(p, i){ p.idx = idxQueue[i]; });
+    }
+
+    complete.forEach(function(p){
+      if(Math.abs(p.lat) > 90 || Math.abs(p.lon) > 180){
+        out.errors.push({line:p.line, text:p.raw, message:'إحداثي خارج النطاق'});
+        return;
+      }
+      out.points.push(p);
+      out.kinds[p.kind || 'mixed'] = (out.kinds[p.kind || 'mixed'] || 0) + 1;
+      if(p.reversed) out.reversed++;
+    });
+
+    // order by the numbers printed on the sheet when they form a clean 1..N set
+    if(out.points.length > 2){
+      var allNum = out.points.every(function(p){ return typeof p.idx === 'number'; });
+      if(allNum){
+        var seen = {}, clean = true;
+        out.points.forEach(function(p){ if(seen[p.idx]) clean = false; seen[p.idx] = 1; });
+        var sorted = out.points.slice().sort(function(a,b){ return a.idx - b.idx; });
+        var okSeq = sorted.every(function(p, k){ return p.idx === k + 1; });
+        if(clean && okSeq){ out.points = sorted; out.numbered = true; }
+      }
+    }
+    if(out.reversed) out.notes.push('الأرقام كانت مكتوبة بالعكس على الورقة (ثواني الأول ودرجات في الآخر) — عكستها تلقائيًا.');
+    if(out.numbered) out.notes.push('رتبت النقط حسب أرقامها المكتوبة على الورقة.');
     return out;
+  }
+
+  function parseLine(line, opts){
+    var r = parseText(line, opts);
+    return r.points.length ? {point:r.points[0], kind:r.points[0].kind} : {error:(r.errors[0] && r.errors[0].message) || 'مش قادر أقرا السطر'};
+  }
+
+  function segInt(p1, p2, p3, p4){
+    function o(a, b, c){ var v = (b.e-a.e)*(c.n-a.n) - (b.n-a.n)*(c.e-a.e); return v > 1e-9 ? 1 : (v < -1e-9 ? -1 : 0); }
+    var d1 = o(p3, p4, p1), d2 = o(p3, p4, p2), d3 = o(p1, p2, p3), d4 = o(p1, p2, p4);
+    return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+  }
+  function selfIntersecting(pts){
+    var n = pts.length;
+    for(var i = 0; i < n; i++){
+      for(var j = i + 2; j < n; j++){
+        if(i === 0 && j === n - 1) continue;
+        if(segInt(pts[i], pts[(i+1)%n], pts[j], pts[(j+1)%n])) return true;
+      }
+    }
+    return false;
   }
 
   function computePolygon(points, opts){
@@ -436,6 +569,7 @@ var Geo = (function(){
       res.sides.push({from:i+1, to:j+1, len:len, bearing:brg});
       res.perimeter += len;
     }
+    if(n >= 3) res.selfIntersect = selfIntersecting(res.utm);
     if(n >= 3){
       var ar = 0;
       for(i=0; i<n; i++){
@@ -544,6 +678,12 @@ var Geo = (function(){
     }
     if(p.points.length && p.points.length < 3){
       m += '<div class="msg warn">أقل من 3 نقط — مش هينفع نحسب مساحة.</div>';
+    }
+    if(state.ocrConf != null && state.ocrConf < 70){
+      m += '<div class="msg err">ثقة قراءة الصورة ' + state.ocrConf + '% — دي قراءة مش مؤكدة. راجع كل رقم بنفسك قبل ما تعتمد النتيجة.</div>';
+    }
+    if(state.res && state.res.selfIntersect){
+      m += '<div class="msg err">حدود القطعة بتتقاطع مع نفسها — ترتيب النقط غالبًا غلط، والمساحة مش صحيحة.</div>';
     }
     if(p.guessed){
       m += '<div class="msg warn">مفيش حروف N/E على الأسطر، فالترتيب (خط العرض الأول) تخمين مني. لو النتيجة مقلوبة اضغط الزرار تحت.</div>';
@@ -788,17 +928,14 @@ var Geo = (function(){
         await loadScript('https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js');
       }
       ocrStatus('بيقرا الصورة...', 0.1);
-      var worker = await Tesseract.createWorker('eng', 1, {
+      var worker = await Tesseract.createWorker(['ara','eng'], 1, {
         logger: function(m){
           if(m.status === 'recognizing text') ocrStatus('بيقرا الصورة...', 0.1 + 0.9*m.progress);
           else ocrStatus(m.status, 0.1);
         }
       });
-      await worker.setParameters({
-        tessedit_char_whitelist: "0123456789.,;:°'\"NSEWnsew- ",
-        preserve_interword_spaces: '1'
-      });
-      var out = await worker.recognize(file);
+      await worker.setParameters({ preserve_interword_spaces: '1' });
+      var out = await worker.recognize(file, { rotateAuto: true });
       await worker.terminate();
       var text = (out && out.data && out.data.text) ? out.data.text : '';
       if(!text.trim()){
@@ -806,7 +943,13 @@ var Geo = (function(){
         return;
       }
       ta.value = text.trim();
-      ocrStatus('اتقرأ. راجع الأرقام تحت وصحّح أي غلط قبل الحساب.', null);
+      var conf = Math.round((out && out.data && out.data.confidence) || 0);
+      state.ocrConf = conf;
+      if(conf && conf < 70){
+        ocrStatus('اتقرأ بس بثقة ' + conf + '% بس. الأرقام ممكن تكون غلط — راجعها سطر سطر، ولو مش واضحة صوّر الورقة تاني أقرب وبنور أحسن. مفيش حساب لحد ما تضغط احسب.', null);
+      } else {
+        ocrStatus('اتقرأ' + (conf ? ' (ثقة ' + conf + '%)' : '') + '. راجع الأرقام تحت وصحّح أي غلط، وبعدين اضغط احسب.', null);
+      }
       parse();
     } catch(err){
       ocrStatus('قارئ الصور محتاج إنترنت أول مرة. الصق النص في الخانة بدل الصورة.', null);
