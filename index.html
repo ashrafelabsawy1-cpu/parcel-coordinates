@@ -908,6 +908,24 @@ var Geo = (function(){
     download('parcel.csv', buildCSV(), 'text/csv;charset=utf-8');
   });
 
+  // ---------- OCR (loaded only on demand) ----------
+  function loadScript(src){
+    return new Promise(function(resolve, reject){
+      var sc = document.createElement('script');
+      sc.src = src; sc.async = true;
+      sc.onload = resolve;
+      sc.onerror = function(){ reject(new Error('load failed')); };
+      document.head.appendChild(sc);
+    });
+  }
+  function ocrStatus(txt, pct){
+    $('ocrStatus').textContent = txt;
+    var bar = $('ocrBar');
+    if(pct == null){ bar.hidden = true; return; }
+    bar.hidden = false;
+    bar.querySelector('i').style.width = Math.round(pct*100) + '%';
+  }
+
   // ---------- photo: crop, upscale, then OCR the best rotation ----------
   var ocrImg = null;        // loaded HTMLImageElement
   var cropRect = null;      // {x,y,w,h} in image pixels
