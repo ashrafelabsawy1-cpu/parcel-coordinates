@@ -125,8 +125,9 @@
   <div class="row" id="swapRow" hidden>
     <button id="btnSwap" class="ghost">الأرقام مقلوبة؟ بدّل الترتيب</button>
   </div>
-  <div class="row" id="zoneRow" hidden>
-    <select id="zoneSel" style="flex:1;min-height:46px;border-radius:11px;border:1px solid var(--line);padding:8px;font-family:inherit;font-size:15px;background:#f7faf8"></select>
+  <div id="zoneRow" hidden style="margin-top:10px">
+    <label for="zoneSel">المنطقة (UTM zone)</label>
+    <select id="zoneSel" aria-label="UTM zone" style="width:100%;min-height:46px;border-radius:11px;border:1px solid var(--line);padding:8px;font-family:inherit;font-size:15px;background:#f7faf8"></select>
   </div>
   <div id="messages"></div>
 </section>
