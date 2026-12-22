@@ -268,11 +268,16 @@ var Geo = (function(){
   function parseUTM(nums, dirs, bigIdx, opts){
     var i1 = bigIdx[0], i2 = bigIdx[1];
     var zone = null, band = null, k, i;
-    for(i=0; i<i1; i++){
-      var v = nums[i];
-      if(Math.abs(v) >= 1 && Math.abs(v) <= 60 && Math.abs(v) === Math.floor(Math.abs(v))){ zone = Math.abs(v); break; }
-    }
     for(k=0; k<dirs.length; k++){ if(BANDS.indexOf(dirs[k]) >= 0){ band = dirs[k]; break; } }
+    // A bare leading number is only a zone when a band letter confirms it (36R).
+    // Without the letter it is almost always a line number (1, 2, 3 ...) and
+    // reading it as a zone would silently move the whole parcel to another band.
+    if(band){
+      for(i=0; i<i1; i++){
+        var v = nums[i];
+        if(Math.abs(v) >= 1 && Math.abs(v) <= 60 && Math.abs(v) === Math.floor(Math.abs(v))){ zone = Math.abs(v); break; }
+      }
+    }
     var e = nums[i1], n = nums[i2];
     var swapped = false;
     if(Math.abs(e) > Math.abs(n) && Math.abs(n) < 900000){ var tmp = e; e = n; n = tmp; swapped = true; }
@@ -280,7 +285,8 @@ var Geo = (function(){
     var zoneNote = null;
     if(zone === null){
       zone = opts.zone || 36;
-      zoneNote = 'مفيش منطقة (zone) مكتوبة — استخدمت ' + zone + (south ? 'S' : 'N') + '. غيّرها لو الورقة غير كده.';
+      zoneNote = (opts.zone ? 'المنطقة (zone) اتقرأت من أول الورقة: ' : 'مفيش منطقة (zone) مكتوبة — استخدمت ')
+        + zone + (south ? 'S' : 'N') + '. غيّرها من القايمة لو الورقة غير كده.';
     }
     if(e < 100000 || e > 1000000) return {error:'قيمة الشرق (Easting) مش منطقية: ' + e};
     if(n < 0 || n > 10000000) return {error:'قيمة الشمال (Northing) مش منطقية: ' + n};
@@ -384,7 +390,12 @@ var Geo = (function(){
 
   function parseText(text, opts){
     opts = opts || {};
-    var lines = String(text || '').split(/\r?\n/);
+    var raw = String(text || '');
+    if(!opts.zone){
+      var hz = raw.match(/(?:zone|\u0632\u0648\u0646|\u0645\u0646\u0637\u0642\u0629|\u0645\u0646\u0637\u0642\u0647)\s*[:#]?\s*(\d{1,2})/i);
+      if(hz){ var zz = parseInt(hz[1], 10); if(zz >= 1 && zz <= 60) opts.zone = zz; }
+    }
+    var lines = raw.split(/\r?\n/);
     var out = {points:[], errors:[], kinds:{}, orderCount:{latlon:0, lonlat:0}, zone:null, south:false, notes:[], guessed:0};
     lines.forEach(function(line, i){
       if(!line || !line.trim()) return;
