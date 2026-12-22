@@ -15,6 +15,7 @@
     --err:#8c1d1d; --errbg:#fdecec; --ok:#0f5132; --okbg:#e8f5ee;
   }
   *{box-sizing:border-box; -webkit-tap-highlight-color:transparent}
+  [hidden]{display:none !important}
   html,body{margin:0; padding:0}
   body{
     background:var(--bg); color:var(--ink);
@@ -681,8 +682,8 @@ var Geo = (function(){
     var kml = '<?xml version="1.0" encoding="UTF-8"?>\n';
     kml += '<kml xmlns="http://www.opengis.net/kml/2.2"><Document>\n';
     kml += '<name>قطعة أرض — ' + fmt(res.area, 2) + ' م²</name>\n';
-    kml += '<Style id="poly"><LineStyle><color>ff3261 0f</color><width>2</width></LineStyle>';
-    kml += '<PolyStyle><color>4d7f4f1a</color></PolyStyle></Style>\n';
+    kml += '<Style id="poly"><LineStyle><color>ff32510f</color><width>2</width></LineStyle>';
+    kml += '<PolyStyle><color>4d32510f</color></PolyStyle></Style>\n';
     if(pts.length >= 3){
       kml += '<Placemark><name>حدود القطعة</name><styleUrl>#poly</styleUrl><Polygon><tessellate>1</tessellate>';
       kml += '<outerBoundaryIs><LinearRing><coordinates>' + ring + '</coordinates></LinearRing></outerBoundaryIs>';
