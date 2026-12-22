@@ -132,6 +132,16 @@
   <div id="messages"></div>
 </section>
 
+<section class="card" id="cropCard" hidden>
+  <h2>اقرأ الصورة</h2>
+  <div id="cropBox"></div>
+  <div class="hint">اسحب بإيدك حول الجدول بس — القراءة بتبقى أدق بكتير لما تقص الجدول.</div>
+  <div class="row">
+    <button id="btnOcrRun" class="primary">اقرأ الجزء المحدد</button>
+    <button id="btnOcrAll" class="ghost">اقرأ الصورة كلها</button>
+  </div>
+</section>
+
 <section class="card" id="pointsCard" hidden>
   <h2>النقط — عدّل أي رقم قبل الحساب</h2>
   <table class="pts">
@@ -898,23 +908,137 @@ var Geo = (function(){
     download('parcel.csv', buildCSV(), 'text/csv;charset=utf-8');
   });
 
-  // ---------- OCR (loaded only on demand) ----------
-  var ocrLoading = false;
-  function loadScript(src){
+  // ---------- photo: crop, upscale, then OCR the best rotation ----------
+  var ocrImg = null;        // loaded HTMLImageElement
+  var cropRect = null;      // {x,y,w,h} in image pixels
+  var dragStart = null;
+
+  function loadImage(file){
     return new Promise(function(resolve, reject){
-      var s = document.createElement('script');
-      s.src = src; s.async = true;
-      s.onload = resolve;
-      s.onerror = function(){ reject(new Error('load failed')); };
-      document.head.appendChild(s);
+      var img = new Image();
+      img.onload = function(){ resolve(img); };
+      img.onerror = function(){ reject(new Error('bad image')); };
+      img.src = URL.createObjectURL(file);
     });
   }
-  function ocrStatus(txt, pct){
-    $('ocrStatus').textContent = txt;
-    var bar = $('ocrBar');
-    if(pct == null){ bar.hidden = true; return; }
-    bar.hidden = false;
-    bar.querySelector('i').style.width = Math.round(pct*100) + '%';
+
+  function drawCropUI(){
+    var box = $('cropBox');
+    var maxW = Math.min(window.innerWidth - 40, 360);
+    var scale = maxW / ocrImg.naturalWidth;
+    var w = Math.round(ocrImg.naturalWidth * scale), h = Math.round(ocrImg.naturalHeight * scale);
+    box.innerHTML = '';
+    var c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    c.style.touchAction = 'none';
+    c.style.width = w + 'px'; c.style.height = h + 'px';
+    c.style.borderRadius = '10px';
+    var ctx = c.getContext('2d');
+    ctx.drawImage(ocrImg, 0, 0, w, h);
+    box.appendChild(c);
+    var sel = document.createElement('div');
+    sel.id = 'cropSel';
+    sel.style.position = 'absolute';
+    sel.style.border = '2px solid #0f5132';
+    sel.style.background = 'rgba(15,81,50,.15)';
+    sel.style.display = 'none';
+    sel.style.pointerEvents = 'none';
+    box.appendChild(sel);
+    box.style.position = 'relative';
+    $('cropCard').hidden = false;
+
+    function pos(ev){
+      var r = c.getBoundingClientRect();
+      var t = ev.touches ? ev.touches[0] : ev;
+      return {x: Math.max(0, Math.min(w, t.clientX - r.left)), y: Math.max(0, Math.min(h, t.clientY - r.top))};
+    }
+    function down(ev){ ev.preventDefault(); dragStart = pos(ev); sel.style.display = 'block'; }
+    function move(ev){
+      if(!dragStart) return;
+      ev.preventDefault();
+      var p = pos(ev);
+      var x = Math.min(dragStart.x, p.x), y = Math.min(dragStart.y, p.y);
+      var ww = Math.abs(p.x - dragStart.x), hh = Math.abs(p.y - dragStart.y);
+      sel.style.left = x + 'px'; sel.style.top = y + 'px';
+      sel.style.width = ww + 'px'; sel.style.height = hh + 'px';
+      cropRect = {x: x/scale, y: y/scale, w: ww/scale, h: hh/scale};
+    }
+    function up(){ dragStart = null; }
+    c.addEventListener('mousedown', down); c.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', up);
+    c.addEventListener('touchstart', down, {passive:false});
+    c.addEventListener('touchmove', move, {passive:false});
+    c.addEventListener('touchend', up);
+  }
+
+  function cropCanvas(rot, scale){
+    var crop = (cropRect && cropRect.w > 20 && cropRect.h > 20) ? cropRect
+             : {x:0, y:0, w:ocrImg.naturalWidth, h:ocrImg.naturalHeight};
+    var swap = (rot === 90 || rot === 270);
+    var cw = swap ? crop.h : crop.w, ch = swap ? crop.w : crop.h;
+    var canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(cw * scale));
+    canvas.height = Math.max(1, Math.round(ch * scale));
+    var ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.translate(canvas.width/2, canvas.height/2);
+    ctx.rotate(rot * Math.PI/180);
+    ctx.scale(scale, scale);
+    ctx.drawImage(ocrImg, crop.x, crop.y, crop.w, crop.h, -crop.w/2, -crop.h/2, crop.w, crop.h);
+    return canvas;
+  }
+
+  async function ocrImage(){
+    if(!ocrImg) return;
+    var worker = null;
+    try{
+      if(typeof Tesseract === 'undefined'){
+        ocrStatus('بينزّل قارئ النصوص... (محتاج إنترنت أول مرة)', 0.02);
+        await loadScript('https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js');
+      }
+      ocrStatus('بجهّز الصورة...', 0.05);
+      worker = await Tesseract.createWorker(['ara','eng'], 1, {
+        logger: function(m){
+          if(m.status === 'recognizing text') ocrStatus('بيقرا الصورة...', 0.1 + 0.8*m.progress);
+        }
+      });
+      await worker.setParameters({ preserve_interword_spaces: '1' });
+
+      var rotations = [0, 90, 270, 180];
+      var best = null;
+      for(var i = 0; i < rotations.length; i++){
+        ocrStatus('بيقرا الصورة' + (i ? ' (لف ' + rotations[i] + '°)' : '') + '...', 0.1 + 0.8*(i/rotations.length));
+        var canvas = cropCanvas(rotations[i], 2);
+        var res = await worker.recognize(canvas);
+        var conf = (res && res.data && res.data.confidence) || 0;
+        var digits = ((res && res.data && res.data.text) || '').replace(/[^\d\u0660-\u0669]/g, '').length;
+        var score = conf + Math.min(digits, 40) * 0.6;
+        if(!best || score > best.score) best = {score:score, conf:conf, text:(res.data.text || ''), rot:rotations[i], digits:digits};
+        if(best.conf >= 70 && best.digits >= 12) break;   // good enough, stop early
+      }
+      await worker.terminate();
+      worker = null;
+
+      if(!best || !best.text.trim()){
+        ocrStatus('مقدرتش أقرا أرقام في الصورة. جرّب تحدد الجزء اللي فيه الجدول بإيدك، أو صوّر أقرب.', null);
+        return;
+      }
+      ta.value = best.text.trim();
+      state.ocrConf = Math.round(best.conf);
+      var note = best.rot ? ' (لفّيت الصورة ' + best.rot + '° عشان تبقى مظبوطة)' : '';
+      if(state.ocrConf < 70){
+        ocrStatus('اتقرأ بس بثقة ' + state.ocrConf + '%' + note + '. الأرقام ممكن تكون غلط — راجعها سطر سطر، ولو مش واضحة حدد الجدول بإيدك أو صوّر أقرب. مفيش حساب لحد ما تضغط احسب.', null);
+      } else {
+        ocrStatus('اتقرأ (ثقة ' + state.ocrConf + '%' + note + '). راجع الأرقام وبعدين اضغط احسب.', null);
+      }
+      parse();
+    } catch(err){
+      if(worker){ try{ await worker.terminate(); } catch(e){} }
+      ocrStatus('قارئ الصور محتاج إنترنت أول مرة. الصق النص في الخانة بدل الصورة.', null);
+    } finally {
+      $('filePhoto').value = '';
+      $('ocrBar').hidden = true;
+    }
   }
 
   $('btnPhoto').addEventListener('click', function(){ $('filePhoto').click(); });
@@ -923,40 +1047,17 @@ var Geo = (function(){
     var file = e.target.files && e.target.files[0];
     if(!file) return;
     try{
-      if(typeof Tesseract === 'undefined'){
-        ocrStatus('بينزّل قارئ النصوص... (محتاج إنترنت أول مرة)', 0.02);
-        await loadScript('https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js');
-      }
-      ocrStatus('بيقرا الصورة...', 0.1);
-      var worker = await Tesseract.createWorker(['ara','eng'], 1, {
-        logger: function(m){
-          if(m.status === 'recognizing text') ocrStatus('بيقرا الصورة...', 0.1 + 0.9*m.progress);
-          else ocrStatus(m.status, 0.1);
-        }
-      });
-      await worker.setParameters({ preserve_interword_spaces: '1' });
-      var out = await worker.recognize(file, { rotateAuto: true });
-      await worker.terminate();
-      var text = (out && out.data && out.data.text) ? out.data.text : '';
-      if(!text.trim()){
-        ocrStatus('مقدرتش أقرا أرقام في الصورة. جرّب صورة أوضح أو الصق النص.', null);
-        return;
-      }
-      ta.value = text.trim();
-      var conf = Math.round((out && out.data && out.data.confidence) || 0);
-      state.ocrConf = conf;
-      if(conf && conf < 70){
-        ocrStatus('اتقرأ بس بثقة ' + conf + '% بس. الأرقام ممكن تكون غلط — راجعها سطر سطر، ولو مش واضحة صوّر الورقة تاني أقرب وبنور أحسن. مفيش حساب لحد ما تضغط احسب.', null);
-      } else {
-        ocrStatus('اتقرأ' + (conf ? ' (ثقة ' + conf + '%)' : '') + '. راجع الأرقام تحت وصحّح أي غلط، وبعدين اضغط احسب.', null);
-      }
-      parse();
+      ocrImg = await loadImage(file);
+      cropRect = null;
+      drawCropUI();
+      ocrStatus('حدد الجزء اللي فيه الجدول بإيدك (أو سيبها كلها) واضغط اقرأ.', null);
     } catch(err){
-      ocrStatus('قارئ الصور محتاج إنترنت أول مرة. الصق النص في الخانة بدل الصورة.', null);
-    } finally {
-      $('filePhoto').value = '';
+      ocrStatus('مش قادر أفتح الصورة دي.', null);
     }
   });
+
+  $('btnOcrRun').addEventListener('click', function(){ ocrImage(); });
+  $('btnOcrAll').addEventListener('click', function(){ cropRect = null; var s2 = $('cropSel'); if(s2) s2.style.display = 'none'; ocrImage(); });
 
   // start empty
   $('ocrStatus').textContent = '';
